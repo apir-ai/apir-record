@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import zipfile
 
-from apir_record import chain_hash, load_json, merkle_root, read_bundle, sha256_hex, verify_anchor, verify_bundle
+from apir_record import chain_hash, load_json, merkle_root, read_bundle, sha256_hex, verify_anchor, verify_bundle, verify_set
 from apir_record import cli
 
 AGENT = "6d9e771a-091b-4409-981e-289a60ecbf4b"
@@ -212,6 +212,30 @@ class Undated(unittest.TestCase):
         self.assertFalse(r["anchored"])
         self.assertTrue(any("carries no timestamp tokens" in s["text"] for s in r["steps"]))
 
+    def test_a_bundle_that_holds_part_of_the_record_says_so(self):
+        events = chain(6)[2:]  # entries 3 to 6: a chain's newest entries, as a large export gives them
+        files = build(events=events, stamp_seq=5)
+        said = files["events.json"].replace(b'"filters": {}', b'"filters": {}, "coverage": {"complete": false, '
+                                            b'"entries_on_record": 6, "rule": "The newest 4 entries of each chain, ending at its head."}')
+        r = verify_bundle(reseal(dict(files, **{"events.json": said}), 4))
+        self.assertTrue(r["ok"], failed(r))
+        notes = [s["text"] for s in r["steps"] if s["kind"] == "note"]
+        self.assertTrue(any("holds 4 of the 6 entries" in n and "newest 4 entries of each chain" in n for n in notes), notes)
+        self.assertTrue(any("all 4 entries, 3 to 6" in s["text"] for s in r["steps"]))
+
+    def test_a_whole_bundle_needs_no_such_note(self):
+        files = build()
+        said = files["events.json"].replace(b'"filters": {}', b'"filters": {}, "coverage": {"complete": true, '
+                                            b'"entries_on_record": 4, "rule": "Every entry on record for this agent at export."}')
+        r = verify_bundle(reseal(dict(files, **{"events.json": said})))
+        self.assertTrue(r["ok"], failed(r))
+        self.assertFalse(any("left out" in s["text"] or "does not say whether" in s["text"] for s in r["steps"]))
+
+    def test_an_older_bundle_is_told_apart(self):
+        r = verify_bundle(build())
+        self.assertTrue(r["ok"], failed(r))
+        self.assertTrue(any("does not say whether it holds every entry" in s["text"] for s in r["steps"]))
+
     def test_a_filtered_export_does_not_claim_the_links(self):
         events = [e for e in chain() if e["sequence_number"] != 2]
         files = build(events=events, drop_anchors=True)
@@ -297,6 +321,114 @@ class Commands(unittest.TestCase):
             code, out = self.run_cli("verify-anchor", path)
             self.assertEqual(code, 0, out)
             self.assertIn("stood at this head", out)
+
+
+SECOND = "0f1e2d3c-4b5a-4000-8000-000000000001"
+PLAN = [
+    {"part": 1, "entries": 3, "ranges": [{"agent_id": AGENT, "seq_from": 1, "seq_to": 3}]},
+    {"part": 2, "entries": 7, "ranges": [{"agent_id": SECOND, "seq_from": 1, "seq_to": 4},
+                                         {"agent_id": AGENT, "seq_from": 4, "seq_to": 6}]},
+]
+
+
+def set_part(k, events, stamp_seq, set_id="s-1"):
+    """One part of a two-part set, as the export writes it: the whole plan rides in coverage.set."""
+    files = build(events=events, stamp_seq=stamp_seq)
+    block = {"complete": False, "entries_on_record": 10, "rule": f"Part {k} of 2 of export set {set_id}.",
+             "set": {"format": "apir.evidence-set.v1", "set_id": set_id, "part": k, "of": 2,
+                     "planned_at": "2026-12-04T01:00:00.000Z", "entries_in_set": 10, "chains_in_set": 2,
+                     "part_max": 7, "scope": "fleet", "parts": PLAN}}
+    said = files["events.json"].replace(b'"filters": {}', b'"filters": {}, "coverage": ' + json.dumps(block).encode())
+    return reseal(dict(files, **{"events.json": said}), len(events))
+
+
+def set_parts(tail=None, first=None, set_id_2="s-1"):
+    """AGENT's six entries cut 1 to 3 and 4 to 6, and SECOND's four whole beside the later range."""
+    a, b = chain(6), chain(4, agent=SECOND)
+    return (set_part(1, a[:3] if first is None else first, 2),
+            set_part(2, (a[3:] if tail is None else tail) + b, 5, set_id_2))
+
+
+class ExportSet(unittest.TestCase):
+    def check(self, *parts):
+        return verify_set([verify_bundle(p) for p in parts], [f"part-{i}.zip" for i in range(1, len(parts) + 1)])
+
+    def test_two_parts_make_one_whole_record(self):
+        one, two = set_parts()
+        s = self.check(two, one)  # the order the files are given in does not matter
+        self.assertTrue(s["ok"], failed(s))
+        self.assertEqual((s["entries"], s["chains"], s["joins"], s["of"]), (10, 2, 1, 2))
+        self.assertTrue(any("1 cut of a chain between two parts" in x["text"] for x in s["steps"]))
+        self.assertTrue(any("APIR's statement of what was on record" in x["text"] for x in s["steps"]))
+
+    def test_a_part_checked_alone_says_it_is_one_part(self):
+        r = verify_bundle(set_parts()[0])
+        self.assertTrue(r["ok"], failed(r))
+        self.assertEqual(r["set"]["part"], 1)
+        self.assertTrue(any("one part of an export set" in x["text"] and "Only this part is checked here" in x["text"]
+                            for x in r["steps"]))
+
+    def test_a_missing_part_fails(self):
+        s = self.check(set_parts()[0])
+        self.assertFalse(s["ok"])
+        self.assertTrue(any(x["ok"] is False and "not given: part 2" in str(x["detail"]) for x in s["steps"]))
+
+    def test_the_same_part_twice_fails(self):
+        one, _ = set_parts()
+        s = self.check(one, one)
+        self.assertFalse(s["ok"])
+        self.assertTrue(any("not given: part 2" in str(x["detail"]) for x in s["steps"]))
+
+    def test_a_cut_that_does_not_join_fails(self):
+        # Entries 4 to 6 of another history: each hashes and links inside its own file, and entry 4 names a
+        # hash that is not entry 3's. Each file passes alone; only the set shows it.
+        tail, prev = [], "cd" * 32
+        for e in chain(6)[3:]:
+            e = dict(e, prev_chain_hash=prev)
+            e["chain_hash"] = prev = chain_hash(e)
+            tail.append(e)
+        one, two = set_parts(tail=tail)
+        self.assertTrue(verify_bundle(two)["ok"])
+        s = self.check(one, two)
+        self.assertFalse(s["ok"])
+        self.assertTrue(any(x["ok"] is False and "does not join" in str(x["detail"]) for x in s["steps"]))
+
+    def test_a_part_of_another_set_fails(self):
+        one, two = set_parts(set_id_2="s-2")
+        s = self.check(one, two)
+        self.assertFalse(s["ok"])
+        self.assertTrue(any("different sets" in str(x["detail"]) for x in s["steps"]))
+
+    def test_a_part_short_of_its_planned_entries_fails(self):
+        one, two = set_parts(first=chain(6)[:2])
+        s = self.check(one, two)
+        self.assertFalse(s["ok"])
+        self.assertTrue(any(x["ok"] is False and "holds exactly the entries planned for part 1" in x["text"]
+                            for x in s["steps"]))
+
+    def test_a_bundle_that_is_no_part_fails(self):
+        s = self.check(set_parts()[0], build())
+        self.assertFalse(s["ok"])
+        self.assertTrue(any("Not every file says it is part of an export set" in x["text"] for x in s["steps"]))
+
+    def test_the_command_checks_a_set_and_exits_1_without_a_part(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, files in enumerate(set_parts(), 1):
+                paths.append(os.path.join(d, f"part-{i}.zip"))
+                with zipfile.ZipFile(paths[-1], "w") as z:
+                    for name, data in files.items():
+                        z.writestr(name, data)
+            with contextlib.redirect_stdout(out):
+                whole = cli.main(["verify-set", *paths])
+                dated = cli.main(["verify-set", *paths, "--require-anchor"])
+                short = cli.main(["verify-set", paths[0]])
+        text = out.getvalue()
+        self.assertEqual((whole, dated, short), (0, 1, 1), text)
+        self.assertIn("The 2 parts hold 10 entries on 2 chains", text)
+        self.assertIn("NOT RUN  The manifest's HMAC", text)
+        self.assertIn("DOES NOT CHECK AS A SET", text)
 
 
 if __name__ == "__main__":

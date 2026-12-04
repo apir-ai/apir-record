@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "apir-record"
-version = "0.2.0"
+version = "0.3.0"
 description = "Check an APIR agent record offline: tamper-evident, hash-chained work history for AI agents, with RFC 3161 timestamps."
 readme = "README.md"
 requires-python = ">=3.9"

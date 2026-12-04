@@ -25,13 +25,30 @@ What a passing bundle does not show: that the log book is complete, that the
 agent was right, or that the exporter included every agent. It shows what the
 agent and its owner reported. Entries after the last stamp rest on APIR's word
 until the next one.
+
+A bundle made since 4 December 2026 says what it holds in ``coverage`` inside
+``events.json``: every entry on record, or which ones (a chain longer than the
+export's limit, and a fleet too large for one file, give each chain's newest
+entries up to its head). This checker repeats that statement as a note. It is
+APIR's statement, inside a file the manifest hashes; nothing here can confirm
+how many entries APIR holds. A bundle made earlier says nothing about it, and
+until that day an export stopped at 5,000 entries, oldest first.
+
+A record too long for one file is exported as a set of parts. Each part is a
+bundle of its own and carries the whole plan in ``coverage.set``: which entries
+of which chain go in which part. :func:`verify_set` takes the parts' results
+and shows that they are one set, that every part is there, that each holds
+exactly the entries planned for it, and that a chain cut between two parts
+joins: the first entry of the later range names the hash of the last entry of
+the range before it. The plan is APIR's statement of what was on record when
+the set was planned; an entry written after that is in no part of it.
 """
 from __future__ import annotations
 
 import json
 import os
 import zipfile
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from .canonical import load_json, sha256_hex, verify_chain
 from .seal import _DRIFT_LIMIT, _b64, _date, _iso_ms, gen_time_to_datetime, merkle_root, read_tsa
@@ -43,6 +60,7 @@ __all__ = [
     "read_bundle",
     "verify_anchor",
     "verify_bundle",
+    "verify_set",
 ]
 
 MANIFEST_FORMAT = "apir.evidence-manifest.v1"
@@ -161,8 +179,13 @@ def verify_bundle(files: Mapping[str, bytes]) -> dict:
     ``agent_id``, ``entries``, ``stamped_entries``, ``later_entries``,
     ``gen_time``), ``anchors``, ``steps`` (each ``{"ok", "text", "detail",
     "kind"}``), and ``signature_checked`` and ``hmac_checked``, always False.
+    Also ``set`` (the bundle's ``coverage.set`` when it is one part of an
+    export set, else None) and ``edges`` (for each chain, the first and last
+    entry in this file), which :func:`verify_set` reads.
     """
     steps: list = []
+    edges: list = []
+    found: dict = {"set": None}
 
     def step(ok: Any, text: str, detail: Any = None, kind: str = "check") -> Any:
         steps.append({"ok": ok, "text": text, "detail": detail, "kind": kind})
@@ -170,7 +193,8 @@ def verify_bundle(files: Mapping[str, bytes]) -> dict:
 
     def done(ok: Any, chains: list, anchors: list, anchored: bool, gen_times: list) -> dict:
         return {"ok": bool(ok), "anchored": anchored, "gen_times": gen_times, "chains": chains, "anchors": anchors,
-                "steps": steps, "signature_checked": False, "hmac_checked": False}
+                "steps": steps, "signature_checked": False, "hmac_checked": False,
+                "set": found["set"], "edges": edges}
 
     # 1. The manifest, and every file against it.
     try:
@@ -220,6 +244,21 @@ def verify_bundle(files: Mapping[str, bytes]) -> dict:
     ok = step(record.get("bundle_id") == manifest.get("bundle_id") and len(events) == manifest.get("event_count"),
               f"events.json is this bundle's, with the {len(events)} entries the manifest counts.") and ok
 
+    coverage = record.get("coverage") if isinstance(record.get("coverage"), dict) else None
+    if coverage is not None and isinstance(coverage.get("set"), dict):
+        found["set"] = coverage["set"]
+    if coverage is None:
+        step(None, "This bundle does not say whether it holds every entry on record. Bundles made before 4 December 2026 "
+             "did not, and an export then stopped at 5,000 entries, oldest first.", None, "note")
+    elif found["set"] is not None:
+        rule = coverage.get("rule") if isinstance(coverage.get("rule"), str) else ""
+        step(None, f"This bundle says it is one part of an export set. {rule} Only this part is checked "
+             "here.".replace("  ", " "), None, "note")
+    elif coverage.get("complete") is not True:
+        rule = coverage.get("rule") if isinstance(coverage.get("rule"), str) else ""
+        step(None, f"This bundle says it holds {len(events)} of the {coverage.get('entries_on_record')} entries APIR had on "
+             f"record at export. {rule} The entries left out are not checked here.".replace("  ", " "), None, "note")
+
     filters = record.get("filters") if isinstance(record.get("filters"), dict) else {}
     by_type = bool(filters.get("event_types"))
     chains = _by_chain(events)
@@ -228,6 +267,9 @@ def verify_bundle(files: Mapping[str, bytes]) -> dict:
         r = verify_chain(group)
         reports[agent_id] = r
         first, last = group[0].get("sequence_number"), group[-1].get("sequence_number")
+        edges.append({"agent_id": agent_id, "entries": len(group), "first_sequence": first, "last_sequence": last,
+                      "first_prev_chain_hash": group[0].get("prev_chain_hash"),
+                      "last_chain_hash": group[-1].get("chain_hash")})
         detail = None
         if r["tampered_sequences"]:
             detail = f"does not recompute at {r['tampered_sequences'][:10]}"
@@ -312,6 +354,159 @@ def verify_bundle(files: Mapping[str, bytes]) -> dict:
 
     anchored = bool(chain_rows) and all(row["gen_time"] for row in chain_rows)
     return done(ok, chain_rows, anchors, anchored, gen_times)
+
+
+#: The fields of ``coverage.set`` that every part of one set carries alike.
+_PLAN_FIELDS = ("format", "set_id", "of", "planned_at", "entries_in_set", "chains_in_set", "part_max", "scope", "parts")
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def verify_set(parts: Sequence[Mapping[str, Any]], names: "Sequence[str] | None" = None) -> dict:
+    """Check that the parts of an export set make one whole record.
+
+    ``parts`` are the results of :func:`verify_bundle`, one for each file, in
+    any order; ``names`` are what to call the files in the steps. Checking the
+    files one at a time and passing the results here keeps one file in memory
+    at a time.
+
+    Shown: every part checks by itself; all carry the same plan; the plan
+    covers each chain from its first entry with no gap; every part is here,
+    once; each holds exactly the entries planned for it; and a chain cut
+    between two parts joins hash to hash.
+
+    Not shown: that the organisation has no other chains, or anything written
+    after the set was planned. The plan is APIR's statement, inside files the
+    manifests hash.
+
+    Returns ``ok``, ``anchored`` (every part is), ``set_id``, ``of``,
+    ``parts_given``, ``entries``, ``chains``, ``planned_at``, ``joins`` and
+    ``steps``.
+    """
+    steps: list = []
+    names = list(names) if names else [f"file {i}" for i in range(1, len(parts) + 1)]
+    plan: dict = {}
+    counted = {"entries": None, "chains": None, "joins": 0}
+
+    def step(ok: Any, text: str, detail: Any = None, kind: str = "check") -> Any:
+        steps.append({"ok": ok, "text": text, "detail": detail, "kind": kind})
+        return ok
+
+    def done(ok: Any) -> dict:
+        return {"ok": bool(ok), "anchored": bool(parts) and all(p.get("anchored") for p in parts),
+                "set_id": plan.get("set_id"), "of": plan.get("of"), "parts_given": len(parts),
+                "entries": counted["entries"], "chains": counted["chains"], "planned_at": plan.get("planned_at"),
+                "joins": counted["joins"], "steps": steps}
+
+    if not parts:
+        step(False, "No files were given.")
+        return done(False)
+
+    ok = True
+    for name, p in zip(names, parts):
+        passed = sum(1 for s in p.get("steps", []) if s.get("ok") is True)
+        failed = sum(1 for s in p.get("steps", []) if s.get("ok") is False)
+        ok = step(bool(p.get("ok")), f"{name} checks by itself: {passed} checks passed, {failed} failed.") and ok
+
+    blocks = [p.get("set") if isinstance(p.get("set"), Mapping) else None for p in parts]
+    outside = [n for n, b in zip(names, blocks) if b is None]
+    if outside:
+        step(False, "Not every file says it is part of an export set.", ", ".join(outside))
+        return done(False)
+    plan.update({k: blocks[0].get(k) for k in _PLAN_FIELDS})
+    alike = len({json.dumps({k: b.get(k) for k in _PLAN_FIELDS}, sort_keys=True, default=str) for b in blocks}) == 1
+    ok = step(alike, f"Every file carries the same plan, for export set {plan.get('set_id')}.",
+              None if alike else "the files name different sets, or different plans") and ok
+    if not alike:
+        return done(False)
+
+    # The plan by itself: parts numbered 1 to n, and each chain's ranges running from 1 with no gap.
+    planned = plan.get("parts") if isinstance(plan.get("parts"), list) else []
+    planned = [p for p in planned if isinstance(p, Mapping)]
+    plan_ok = _is_int(plan.get("of")) and plan["of"] == len(planned) and \
+        [p.get("part") for p in planned] == list(range(1, len(planned) + 1))
+    by_chain: dict = {}
+    for p in planned:
+        for r in p.get("ranges") if isinstance(p.get("ranges"), list) else []:
+            r = r if isinstance(r, Mapping) else {}
+            if not (_is_int(r.get("seq_from")) and _is_int(r.get("seq_to")) and r["seq_to"] >= r["seq_from"]):
+                plan_ok = False
+                continue
+            by_chain.setdefault(str(r.get("agent_id")), []).append((r["seq_from"], r["seq_to"], p.get("part")))
+    total = 0
+    for ranges in by_chain.values():
+        ranges.sort()
+        expect = 1
+        for seq_from, seq_to, _ in ranges:
+            if seq_from != expect:
+                plan_ok = False
+            expect = seq_to + 1
+            total += seq_to - seq_from + 1
+    plan_ok = plan_ok and total == plan.get("entries_in_set") and len(by_chain) == plan.get("chains_in_set")
+    counted["entries"], counted["chains"] = total, len(by_chain)
+    ok = step(plan_ok, f"The plan covers {_count(len(by_chain), 'chain')}, each from its first entry with no gap: "
+              f"{total} entries in {_count(len(planned), 'part')}.",
+              None if plan_ok else f"the plan says {plan.get('entries_in_set')} entries on "
+              f"{plan.get('chains_in_set')} chains in {plan.get('of')} parts") and ok
+
+    numbers = [b.get("part") for b in blocks]
+    wanted = list(range(1, len(planned) + 1))
+    absent = [n for n in wanted if n not in numbers]
+    twice = sorted({n for n in numbers if numbers.count(n) > 1}, key=str)
+    detail = None
+    if absent:
+        detail = f"not given: part {', '.join(str(n) for n in absent)}"
+    elif twice:
+        detail = f"given more than once: part {', '.join(str(n) for n in twice)}"
+    ok = step(not absent and not twice and len(numbers) == len(wanted),
+              f"All {len(planned)} parts are here, each once.", detail) and ok
+
+    # Each file against the ranges planned for it, and the two ends of every range for the joins.
+    held: dict = {}
+    for name, p, b in zip(names, parts, blocks):
+        mine = next((x for x in planned if x.get("part") == b.get("part")), None)
+        want = sorted((str(r.get("agent_id")), r.get("seq_from"), r.get("seq_to"))
+                      for r in (mine.get("ranges") if mine and isinstance(mine.get("ranges"), list) else [])
+                      if isinstance(r, Mapping) and _is_int(r.get("seq_from")) and _is_int(r.get("seq_to")))
+        edges = [e for e in p.get("edges", []) if isinstance(e, Mapping)
+                 and _is_int(e.get("first_sequence")) and _is_int(e.get("last_sequence"))]
+        got = sorted((str(e.get("agent_id")), e["first_sequence"], e["last_sequence"]) for e in edges)
+        whole = len(edges) == len(p.get("edges", [])) and all(
+            e.get("entries") == e["last_sequence"] - e["first_sequence"] + 1 for e in edges)
+        good = mine is not None and bool(want) and want == got and whole
+        ok = step(good, f"{name} holds exactly the entries planned for part {b.get('part')}: "
+                  f"{sum(e.get('entries') or 0 for e in edges)} entries on {_count(len(got), 'chain')}.",
+                  None if good else f"planned {want[:6]}, in the file {got[:6]}") and ok
+        for e in edges:
+            held[(str(e.get("agent_id")), e["first_sequence"])] = e
+
+    joins, broken = 0, []
+    for agent_id, ranges in sorted(by_chain.items()):
+        for (a_from, _a_to, _), (b_from, _b_to, _) in zip(ranges, ranges[1:]):
+            joins += 1
+            before, after = held.get((agent_id, a_from)), held.get((agent_id, b_from))
+            if (before is None or after is None or not before.get("last_chain_hash")
+                    or after.get("first_prev_chain_hash") != before.get("last_chain_hash")):
+                broken.append(f"{agent_id} at entry {b_from}")
+    counted["joins"] = joins
+    if joins:
+        ok = step(not broken, f"{_count(joins, 'cut')} of a chain between two parts: at each, the first entry of the "
+                  "later range names the hash of the last entry of the range before it.",
+                  f"does not join: {', '.join(broken[:10])}" if broken else None) and ok
+    else:
+        step(None, "No chain is cut between two parts, so there is no join to check.", None, "note")
+
+    when = str(plan.get("planned_at") or "").replace("T", " ")[:19]
+    step(None, f"The plan is APIR's statement of what was on record when the set was planned, {when} UTC. Nothing here "
+         "can confirm that the organisation has no other chains, and an entry written after that time is in no part "
+         "of this set.", None, "note")
+    return done(ok)
 
 
 def anchor_tsr_files(block: Any, index: "int | None" = None) -> "dict[str, bytes]":

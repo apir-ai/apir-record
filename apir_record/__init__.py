@@ -7,6 +7,9 @@ recomputes that record on your own machine with the Python standard library:
 * :func:`verify_bundle` checks an agent's exported log book: every file, every
   entry's hash and link, and each chain's head against the RFC 3161 token (the
   authority's signature is checked with openssl);
+* :func:`verify_set` checks the parts of a record too long for one file: that
+  they are one set, that every part is there, and that a chain cut between two
+  parts joins hash to hash;
 * :func:`verify_anchor` checks the stamp a public agent's record answers with;
 * :func:`chain_hash` and :func:`verify_chain` recompute Black Box events, the
   hash-chained, append-only log book of an agent, from their own fields;
@@ -16,9 +19,9 @@ recomputes that record on your own machine with the Python standard library:
 * :class:`EventsClient` sends an agent's actions to its Black Box with inputs
   and outputs hashed locally.
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
-from .bundle import read_bundle, verify_anchor, verify_bundle  # noqa: E402
+from .bundle import read_bundle, verify_anchor, verify_bundle, verify_set  # noqa: E402
 from .canonical import (  # noqa: E402
     EVENT_FIELDS,
     chain_hash,
@@ -37,6 +40,7 @@ __all__ = [
     "read_bundle",
     "verify_anchor",
     "verify_bundle",
+    "verify_set",
     "EVENT_FIELDS",
     "chain_hash",
     "event_canonical",

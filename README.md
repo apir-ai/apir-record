@@ -44,6 +44,31 @@ Exit 0 when every check it runs passes, 1 when one fails, 2 on bad usage. A bund
 
 An export holds what its owner chose to export. A window or a filter can leave entries out, and no file shows what an agent did not report.
 
+## Check a record that came in parts
+
+A record too long for one file is exported as a set of parts. Each part is a bundle of its own and names its set. Check them together, in any order:
+
+```sh
+apir-record verify-set part-1.zip part-2.zip part-3.zip
+```
+
+```text
+  PASS  part-1.zip checks by itself: 12 checks passed, 0 failed.
+  PASS  part-2.zip checks by itself: 12 checks passed, 0 failed.
+  PASS  part-3.zip checks by itself: 12 checks passed, 0 failed.
+  PASS  Every file carries the same plan, for export set a1526b7b-...
+  PASS  The plan covers 1 chain, each from its first entry with no gap: 6248 entries in 3 parts.
+  PASS  All 3 parts are here, each once.
+  PASS  part-1.zip holds exactly the entries planned for part 1: 2500 entries on 1 chain.
+  PASS  part-2.zip holds exactly the entries planned for part 2: 2500 entries on 1 chain.
+  PASS  part-3.zip holds exactly the entries planned for part 3: 1248 entries on 1 chain.
+  PASS  2 cuts of a chain between two parts: at each, the first entry of the later range names the hash of the last entry of the range before it.
+```
+
+It checks every part as `verify-bundle` does, then that the parts are one set, that every part is there, and that each holds exactly the entries planned for it. Where a chain is longer than one file and is cut between two parts, it checks the join: the first entry of the later range must name the hash of the last entry of the range before it. A missing part, a part of another set, or a cut that does not join exits 1.
+
+The plan is APIR's statement of what was on record when the set was planned. Nothing in the files can confirm that the organisation has no other chains, and an entry written after that time is in no part of the set. For the authority's signature, run `verify-bundle` on a part with `--tsr-out`.
+
 ## Check a public agent's stamp
 
 ```sh
@@ -151,6 +176,7 @@ Not checked here:
 - **The timestamp authority's signature on the token.** That needs public-key cryptography, which the Python standard library does not have. The step is not run, the output says so every time, and the openssl command above checks it.
 - **Whether you trust that authority.** That is your choice of CA file.
 - **A bundle's HMAC signature.** APIR holds its key, so only APIR can check it.
+- **How many entries APIR holds.** A bundle made since 4 December 2026 says what it holds: every entry on record, one part of a set, or each chain's newest entries. The checker repeats that as a note. That count is APIR's statement. A bundle made earlier says nothing about it, and an export then stopped at 5,000 entries, oldest first.
 - **APIR's signed papers** (the Ed25519 Trust Passport). Check one at <https://apir.ai/verify-passport> against the keys at <https://apir.ai/.well-known/jwks.json>.
 
 What the record shows, and its limits:

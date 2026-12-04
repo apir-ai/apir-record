@@ -1,6 +1,7 @@
 """The apir-record command.
 
     apir-record verify-bundle <bundle.zip or folder> [--require-anchor] [--tsr-out DIR] [--json]
+    apir-record verify-set <part.zip> <part.zip> [...] [--require-anchor] [--json]
     apir-record verify-anchor <answer.json or -> [--tsr-out DIR] [--json]
     apir-record verify-seal <proof.json> [file ...] [--require-anchor] [--tsr-out DIR] [--json]
     apir-record hash <file> [file ...]
@@ -10,6 +11,8 @@ one fails or a file given is not on the seal, 2 on bad usage. Without
 --require-anchor a record not yet under an outside timestamp exits 0 with a
 warning, because its hashes and links still check; with it, that exits 1.
 verify-anchor exits 0 when the stamp checks, 1 when it does not, 2 on bad usage.
+verify-set checks every part as verify-bundle does, then that the parts are one
+whole export set; it exits 0 only when both hold.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ from .bundle import (
     read_bundle,
     verify_anchor,
     verify_bundle,
+    verify_set,
 )
 from .canonical import load_json
 from .seal import SIGNATURE_NOT_RUN, load_proof, openssl_commands, to_json, tsr_files, verify_proof
@@ -189,6 +193,65 @@ def _verify_bundle(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _verify_set(args: argparse.Namespace) -> int:
+    # One file at a time: a part can be tens of megabytes, and only its result is kept.
+    results, names = [], []
+    for path in args.bundles:
+        try:
+            files = read_bundle(path)
+        except (OSError, ValueError, zipfile.BadZipFile) as err:
+            sys.stderr.write(f"Could not read {path} as a bundle: {err}\n")
+            return 2
+        r = verify_bundle(files)
+        del files
+        r.pop("anchors", None)
+        results.append(r)
+        names.append(os.path.basename(os.path.normpath(path)) or path)
+    s = verify_set(results, names)
+    failed = not s["ok"] or (args.require_anchor and not s["anchored"])
+
+    if args.json:
+        out = dict(s)
+        out["files"] = [{"file": n, "ok": r["ok"], "anchored": r["anchored"], "chains": r["chains"],
+                         "part": (r.get("set") or {}).get("part")} for n, r in zip(names, results)]
+        out["signature_check"] = {"run": False, "why": SIGNATURE_NOT_RUN, "commands": []}
+        out["hmac_check"] = {"run": False, "why": HMAC_NOT_RUN}
+        sys.stdout.write(to_json(out) + "\n")
+        return 1 if failed else 0
+
+    sys.stdout.write("APIR evidence set\n\n")
+    _print_steps(s["steps"])
+    for name, r in zip(names, results):
+        bad = [x for x in r["steps"] if x["ok"] is False]
+        if bad:
+            sys.stdout.write(f"\n{name}, the checks that failed:\n")
+            _print_steps(bad)
+    sys.stdout.write("\n  NOT RUN  The authority's signature on each timestamp token. Run verify-bundle on a part with\n"
+                     "           --tsr-out <dir>: it writes the token files and prints the openssl commands.\n")
+    sys.stdout.write(f"  NOT RUN  {HMAC_NOT_RUN}\n")
+
+    if not s["ok"]:
+        verdict = "DOES NOT CHECK AS A SET: see the step marked FAIL."
+    else:
+        stamped = sum(c["stamped_entries"] for r in results for c in r["chains"])
+        total = sum(c["entries"] for r in results for c in r["chains"])
+        times = [t for r in results for t in r["gen_times"]]
+        chains = s["chains"]
+        held = (f"The {s['parts_given']} parts hold {total} entries on {chains} chain{'' if chains == 1 else 's'}: "
+                "every entry the plan names, with no gap between parts.")
+        if not s["anchored"]:
+            verdict = (f"NOT FULLY DATED: {held} A chain in a part has no head under an outside timestamp."
+                       if args.require_anchor else
+                       f"Checks, not fully dated. {held} A chain in a part has no head under an outside timestamp, "
+                       "so only its internal consistency is shown.")
+        else:
+            when = max(times).replace("T", " ")[:19]
+            verdict = (f"CHECKS without APIR. {held} {stamped} of {total} entries are under an outside stamp, the "
+                       f"latest dated {when} UTC. The authority's signature was not checked here.")
+    sys.stdout.write(f"\n{verdict}\n{_LOG_BOOK}\n")
+    return 1 if failed else 0
+
+
 def _verify_anchor(args: argparse.Namespace) -> int:
     try:
         if args.answer == "-":
@@ -259,6 +322,16 @@ def _parser() -> argparse.ArgumentParser:
     b.add_argument("--tsr-out", metavar="DIR", help="write each token and root to DIR for the openssl check")
     b.add_argument("--json", action="store_true", help="print the result as JSON")
     b.set_defaults(run=_verify_bundle)
+
+    s = sub.add_parser("verify-set", help="check the parts of an export set together, offline",
+                       description="A record too long for one file is exported as a set of parts. Check each part "
+                                   "as verify-bundle does, then that the parts are one set, that every part is "
+                                   "here, that each holds exactly the entries planned for it, and that a chain cut "
+                                   "between two parts joins hash to hash.")
+    s.add_argument("bundles", nargs="+", metavar="part", help="every part of the set: the zips, or the folders they were unpacked into")
+    s.add_argument("--require-anchor", action="store_true", help="fail a set with a chain not under an outside timestamp")
+    s.add_argument("--json", action="store_true", help="print the result as JSON")
+    s.set_defaults(run=_verify_set)
 
     a = sub.add_parser("verify-anchor", help="check a public agent's latest stamp offline",
                        description="Check the stamp in a public agent's verify-black-box answer offline: its head is "
