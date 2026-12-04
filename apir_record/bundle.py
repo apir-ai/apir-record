@@ -295,6 +295,13 @@ def verify_bundle(files: Mapping[str, bytes]) -> dict:
              "score. It is not a rating: a rating comes only from the Trust Genome, and an agent without one is Unrated. "
              "Rewriting those entries would break their hashes, so their words stay.", None, "note")
 
+    by_recorder = sum(1 for e in events if isinstance(e, Mapping) and isinstance(e.get("data_accessed"), Mapping)
+                      and isinstance(e["data_accessed"].get("recorder"), Mapping))
+    if by_recorder:
+        step(None, f"{by_recorder} entries were written by a recorder the agent's owner ran beside the agent. Each shows "
+             "a call that passed through it, as hashes and call facts. None shows a call that went around the recorder, "
+             "and none is a statement by the model's provider.", None, "note")
+
     # 3. The outside stamps.
     anchors: list = []
     if "anchors.json" not in files:

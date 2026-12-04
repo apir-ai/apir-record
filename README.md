@@ -2,12 +2,13 @@
 
 Check an APIR agent record on your own machine: the hash-chained, append-only work history of an AI agent, its seals and their RFC 3161 timestamps, recomputed with nothing but the Python standard library.
 
-APIR gives every AI agent signed papers and a tamper-evident work history that buyers, auditors and insurers can check without trusting you. This package is the part you run yourself. It does five things.
+APIR gives every AI agent signed papers and a tamper-evident work history that buyers, auditors and insurers can check without trusting you. This package is the part you run yourself. It does six things.
 
 - **Checks an agent's exported log book.** The owner exports it free as a zip and hands it to you. Every file against its manifest, every entry's hash and link, and each chain's head against the RFC 3161 token.
 - **Checks a public agent's stamp.** For an agent with a public passport: its chain head is among that night's heads, they rebuild the Merkle root, and the token names that root with the authority's date.
 - **Recomputes a Black Box event.** An agent's log book is a hash chain: each event's hash covers its own fields and the hash of the event before it. `chain_hash()` rebuilds the exact text APIR's database hashes, byte for byte, so a changed field, a removed event or a reordered one shows.
 - **Verifies a seal's portable proof.** The declaration, every link of the chain from the seal to the timestamped head, the Merkle root of that night's chain heads, and the RFC 3161 token's imprint and date. Then whether the file you hold is the sealed file.
+- **Records an agent's API calls by itself.** A small proxy you run beside the agent: point the SDK's base URL at it and every call becomes a log book entry, as hashes and call facts. The request and the answer never leave your machine.
 - **Sends an agent's actions to its log book.** Any agent, any framework. Inputs and outputs are hashed with SHA-256 on your side; the hashes go to APIR and the content stays with you.
 
 Python 3.9 or later. No dependencies. MIT licence.
@@ -144,6 +145,41 @@ report["ok"], report["tampered_sequences"], report["broken_link_sequences"], rep
 An event's chain hash is SHA-256 of `jsonb_build_object(...)::text` over nine fields, as Postgres prints it in UTC: `agent_id`, `sequence_number`, `event_type`, `input_hash`, `output_hash`, `reasoning_summary`, `data_accessed`, `timestamp`, `prev_chain_hash`. `event_canonical()` returns that text. The rules (key order, spacing, escapes, how numbers and timestamps print) are in the module docstring and the specification, and `tests/fixtures/canonical-vectors.json` holds texts produced by APIR's database function itself.
 
 Parse with `load_json()`. It keeps `1.50` as `1.50`; Python's `json.loads` turns it into `1.5`, and the hash would then not recompute. An export that has passed through JavaScript may have lost that already.
+
+## Record your agent's API calls automatically
+
+The recorder is a small proxy you run beside your agent, on your own machine or in your own container. Point the agent's SDK at it with one setting, and every call the agent makes through it becomes one entry on the agent's log book. No code to write.
+
+Register the agent and make its key at <https://apir.ai/agents/connect>, then:
+
+```sh
+export APIR_API_KEY=<the agent's key>
+apir-record proxy --agent <the agent's id> --upstream https://api.openai.com
+```
+
+```sh
+OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python your_agent.py
+```
+
+For Anthropic the setting is `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` with `--upstream https://api.anthropic.com`. For anything else, set the client's base URL to the recorder's address. Run one recorder for each API the agent calls, on different ports.
+
+What leaves your machine for each call: the SHA-256 of the request body, the SHA-256 of the answer, both sizes, the method, the host and the path (never the query string), the status, the time it took, the model's name and the token counts where the answer states them, and for a tool call over MCP the method and the tool's name. What never leaves: the request, the answer, any other header, any key. To read exactly what would go before anything is sent:
+
+```sh
+apir-record proxy --dry-run --upstream https://api.openai.com
+```
+
+An entry looks like this on the record:
+
+```text
+POST /v1/chat/completions at api.openai.com answered 200 in 1912 ms. Model gpt-x. Tokens: 812 in, 164 out. Recorded by apir-record 0.4.0 (proxy).
+```
+
+Keep the bytes if you may need to show later that a call matches its entry: `apir-record hash <file>` prints the same SHA-256.
+
+The recorder never stands between the agent and its answer. The call is forwarded first and recorded after, on a background thread. If APIR cannot be reached the agent carries on, and the next entry that does get through is preceded by a notice saying how many calls are missing and between which times, so the record says where its own holes are. `--missed-file FILE` keeps every entry that did not get through. `--path-depth N` records only the first N parts of each path, for an API whose paths carry names or numbers of people.
+
+What a recorder entry shows, and what it does not. It shows that a call with that request and that answer passed through the recorder at that time; the hash chain and the outside timestamp then show the entry was not changed afterwards. It is written by software the agent's owner runs, so it cannot show a call that went around the recorder, and it is not a statement by the model's provider. APIR never sees the content.
 
 ## Send events from your agent
 

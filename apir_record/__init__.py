@@ -17,9 +17,12 @@ recomputes that record on your own machine with the Python standard library:
   the chain, the Merkle root and the RFC 3161 token's imprint and date (the
   authority's signature is checked with openssl, see :func:`openssl_commands`);
 * :class:`EventsClient` sends an agent's actions to its Black Box with inputs
-  and outputs hashed locally.
+  and outputs hashed locally;
+* :class:`RecordingProxy` and :class:`Recorder` are the recorder: a local proxy
+  that puts every API call an agent makes on its log book by itself, as hashes
+  and call facts, with the request and the answer staying on your machine.
 """
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .bundle import read_bundle, verify_anchor, verify_bundle, verify_set  # noqa: E402
 from .canonical import (  # noqa: E402
@@ -33,6 +36,7 @@ from .canonical import (  # noqa: E402
     verify_chain,
 )
 from .events import APIRError, EventsClient, EVENT_TYPES, make_event  # noqa: E402
+from .recorder import Recorder, RecordingProxy  # noqa: E402
 from .seal import FORMAT, SIGNATURE_NOT_RUN, merkle_root, openssl_commands, read_tsa, verify_proof  # noqa: E402
 
 __all__ = [

@@ -137,6 +137,25 @@ class Passing(unittest.TestCase):
         self.assertTrue(r["ok"], failed(r))
         self.assertFalse(any("hourly monitor" in s["text"] for s in r["steps"]))
 
+    def test_entries_written_by_a_recorder_are_named(self):
+        events, prev = [], None
+        for i in range(1, 4):
+            e = load_json(json.dumps({
+                "agent_id": AGENT, "sequence_number": i, "event_type": "tool_call", "input_hash": "aa" * 32,
+                "output_hash": "bb" * 32, "reasoning_summary": f"POST /v1/chat/completions answered 200 in {i} ms.",
+                "prev_chain_hash": prev, "timestamp": f"2026-10-31T0{i}:00:00.123456+00:00",
+                "data_accessed": {"recorder": {"name": "apir-record", "version": "0.4.0", "mode": "proxy"},
+                                  "call": {"status": 200, "ms": i}}}).encode())
+            e["chain_hash"] = prev = chain_hash(e)
+            events.append(e)
+        files = build(events=events, stamp_seq=3)
+        head = {"format": "apir.evidence-bundle.v1", "bundle_id": "b-1", "org_id": "o-1", "filters": {}, "event_count": 3}
+        mine = (json.dumps(head)[:-1] + ', "events": ' + json.dumps(events) + "}").encode()
+        r = verify_bundle(reseal(dict(files, **{"events.json": mine}), 3))
+        self.assertTrue(r["ok"], failed(r))
+        notes = [s["text"] for s in r["steps"] if s["kind"] == "note"]
+        self.assertTrue(any("3 entries were written by a recorder" in n and "went around the recorder" in n for n in notes), notes)
+
     def test_numbers_keep_their_written_form(self):
         # 88.00 printed by the database hashes differently from 88: the reason the export must not pass through JS.
         files = build()

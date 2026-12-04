@@ -5,6 +5,7 @@
     apir-record verify-anchor <answer.json or -> [--tsr-out DIR] [--json]
     apir-record verify-seal <proof.json> [file ...] [--require-anchor] [--tsr-out DIR] [--json]
     apir-record hash <file> [file ...]
+    apir-record proxy --agent <agent id> --upstream <https://api...> [--port 8787] [--dry-run]
 
 verify-bundle and verify-seal exit 0 when every check they run passes, 1 when
 one fails or a file given is not on the seal, 2 on bad usage. Without
@@ -13,6 +14,9 @@ warning, because its hashes and links still check; with it, that exits 1.
 verify-anchor exits 0 when the stamp checks, 1 when it does not, 2 on bad usage.
 verify-set checks every part as verify-bundle does, then that the parts are one
 whole export set; it exits 0 only when both hold.
+proxy runs the recorder: a local proxy that forwards an agent's API calls and
+puts one entry for each on the agent's log book. Its key is read from the
+environment (APIR_API_KEY), never from the command line.
 """
 from __future__ import annotations
 
@@ -34,6 +38,8 @@ from .bundle import (
     verify_set,
 )
 from .canonical import load_json
+from .events import DEFAULT_URL, EventsClient
+from .recorder import Recorder, RecordingProxy, _print_entry, base_url_hint
 from .seal import SIGNATURE_NOT_RUN, load_proof, openssl_commands, to_json, tsr_files, verify_proof
 
 _LOCKED = "APIR sealed the declaration and the files. APIR did not determine how the work was made."
@@ -292,6 +298,53 @@ def _verify_anchor(args: argparse.Namespace) -> int:
     return 0 if r["ok"] else 1
 
 
+def _proxy(args: argparse.Namespace) -> int:
+    out = sys.stdout
+    client = None
+    if not args.dry_run:
+        try:
+            client = EventsClient(args.agent or "", os.environ.get(args.key_env, ""), url=args.events_url)
+        except ValueError as err:
+            sys.stderr.write(f"{err} Set {args.key_env} in the environment, or try --dry-run first.\n")
+            return 2
+    try:
+        recorder = Recorder(client, event_type=args.type, missed_file=args.missed_file, dry_run=args.dry_run,
+                            on_entry=_print_entry if (args.dry_run or args.print) else None)
+        proxy = RecordingProxy(args.upstream, recorder, host=args.host, port=args.port, path_depth=args.path_depth)
+    except (ValueError, OSError) as err:
+        sys.stderr.write(f"The recorder could not start: {err}\n")
+        return 2
+    if not args.quiet:
+        out.write(f"apir-record {__version__}: recording calls to {proxy.upstream}\n")
+        out.write("Point the agent at the recorder:\n")
+        for line in base_url_hint(proxy.upstream, proxy.host, proxy.port):
+            out.write(f"  {line}\n")
+        if args.dry_run:
+            out.write("Dry run: nothing is sent to APIR. Each entry that would be sent is printed below.\n")
+        else:
+            out.write(f"Each call becomes one entry on the log book of agent {client.agent_id}.\n")
+        out.write("What leaves this machine: SHA-256 hashes of the request and the answer, their sizes, the method, "
+                  "host and path, the status, the timing, the model's name and the token counts. "
+                  "No request, answer, header or key.\n")
+        if args.host not in ("127.0.0.1", "localhost", "::1"):
+            out.write("WARNING: listening beyond this machine. The recorder speaks plain HTTP and forwards "
+                      "whatever credentials a caller sends.\n")
+        out.write("Stop with Ctrl+C.\n")
+        out.flush()
+    try:
+        proxy.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        proxy.close()
+        st = recorder.stats()
+        if not args.quiet:
+            missing = st["dropped"] + st["refused"] + st["unanswered"]
+            out.write(f"\nStopped. Calls seen: {st['seen']}. On the record: {st['recorded']}. "
+                      f"Not confirmed on the record: {missing}.\n")
+    return 0
+
+
 def _hash(args: argparse.Namespace) -> int:
     code = 0
     for p in args.files:
@@ -357,6 +410,26 @@ def _parser() -> argparse.ArgumentParser:
                        "the fingerprint APIR records. '-' reads standard input.")
     h.add_argument("files", nargs="+", metavar="file")
     h.set_defaults(run=_hash)
+
+    p = sub.add_parser("proxy", help="run the recorder: put every API call an agent makes on its log book",
+                       description="Run a local proxy beside your agent. It forwards each request to the API you "
+                                   "name and records one log book entry for it: hashes, sizes, status, timing, "
+                                   "model and token counts. The request and the answer never leave your machine. "
+                                   "The APIR key is read from the environment.")
+    p.add_argument("--agent", help="the agent's id, as shown on its connect page (not needed with --dry-run)")
+    p.add_argument("--upstream", required=True, help="the API to forward to, for example https://api.openai.com")
+    p.add_argument("--port", type=int, default=8787, help="the local port to listen on (default 8787)")
+    p.add_argument("--host", default="127.0.0.1", help="the local address to listen on (default 127.0.0.1)")
+    p.add_argument("--type", default="tool_call", help="the event type each call is recorded as (default tool_call)")
+    p.add_argument("--path-depth", type=int, default=None, metavar="N",
+                   help="record only the first N parts of each path, for APIs whose paths name people")
+    p.add_argument("--missed-file", metavar="FILE", help="append every entry that did not reach APIR to FILE")
+    p.add_argument("--dry-run", action="store_true", help="send nothing; print each entry that would be sent")
+    p.add_argument("--print", action="store_true", help="also print each entry once it is on the record")
+    p.add_argument("--key-env", default="APIR_API_KEY", metavar="NAME", help="the environment variable holding the APIR key")
+    p.add_argument("--events-url", default=DEFAULT_URL, help=argparse.SUPPRESS)
+    p.add_argument("--quiet", action="store_true", help="print nothing but errors")
+    p.set_defaults(run=_proxy)
     return ap
 
 
