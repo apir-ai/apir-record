@@ -172,12 +172,14 @@ apir-record proxy --dry-run --upstream https://api.openai.com
 An entry looks like this on the record:
 
 ```text
-POST /v1/chat/completions at api.openai.com answered 200 in 1912 ms. Model gpt-x. Tokens: 812 in, 164 out. Recorded by apir-record 0.4.0 (proxy).
+POST /v1/chat/completions at api.openai.com answered 200 in 1912 ms. Model gpt-x. Tokens: 812 in, 164 out. Recorded by apir-record 0.4.1 (proxy).
 ```
 
 Keep the bytes if you may need to show later that a call matches its entry: `apir-record hash <file>` prints the same SHA-256.
 
 The recorder never stands between the agent and its answer. The call is forwarded first and recorded after, on a background thread. If APIR cannot be reached the agent carries on, and the next entry that does get through is preceded by a notice saying how many calls are missing and between which times, so the record says where its own holes are. `--missed-file FILE` keeps every entry that did not get through. `--path-depth N` records only the first N parts of each path, for an API whose paths carry names or numbers of people.
+
+Who may call the recorder. It listens on `127.0.0.1` and takes a request only when the request is addressed to this machine (`127.0.0.1`, `localhost` or `::1`) and was not sent by a web page: a request carrying a browser's `Origin` header, a cross-site `Sec-Fetch-Site` header or another name in its `Host` header is answered 403, is not forwarded and is not recorded. That stops a page open in a browser on the same machine from putting entries on your agent's record. If your agent reaches the recorder by another name, for example a container's service name, start it with `--allow-host <name>`. It does not stop another program run by the same user on the same machine, so run it where you would run the agent itself.
 
 What a recorder entry shows, and what it does not. It shows that a call with that request and that answer passed through the recorder at that time; the hash chain and the outside timestamp then show the entry was not changed afterwards. It is written by software the agent's owner runs, so it cannot show a call that went around the recorder, and it is not a statement by the model's provider. APIR never sees the content.
 

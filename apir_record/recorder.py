@@ -45,7 +45,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from . import __version__
 from .events import MAX_BATCH, APIRError, EventsClient, make_event
@@ -369,6 +369,16 @@ def base_url_hint(upstream: str, host: str, port: int) -> "list[str]":
     return [f"Set your client's base URL to {here}{u.path.rstrip('/')} in place of {upstream.rstrip('/')}"]
 
 
+def _host_name(value: str) -> str:
+    """The name in a Host header or an address, lowercased, without its port or brackets."""
+    v = value.strip().lower()
+    if v.startswith("["):  # [::1]:8787
+        return v[1:v.index("]")] if "]" in v else v[1:]
+    if v.count(":") == 1:  # name:port or 127.0.0.1:port
+        return v.split(":", 1)[0]
+    return v  # a bare name, or a bare IPv6 address
+
+
 class RecordingProxy:
     """A local HTTP proxy that forwards every request to ``upstream`` and records each call.
 
@@ -379,13 +389,32 @@ class RecordingProxy:
     record (``/customers/4521/notes`` at depth 1 is ``/customers``), for an API
     whose paths carry names or numbers of people. The query string is never
     recorded at any depth.
+
+    The proxy takes a request only when its ``Host`` header names this machine
+    (``127.0.0.1``, ``localhost``, ``::1``, the address it listens on, or a
+    name in ``allow_hosts``) and no browser sent it (no ``Origin`` header, no
+    cross-site ``Sec-Fetch-Site``). Anything else is answered 403, is not
+    forwarded and is not recorded, so a web page open on the same machine
+    cannot put entries on the agent's record. It does not stop another program
+    run by the same user on the same machine.
     """
 
     def __init__(self, upstream: str, recorder: Recorder, *, host: str = "127.0.0.1", port: int = 8787,
-                 timeout: float = 600.0, path_depth: "int | None" = None) -> None:
+                 timeout: float = 600.0, path_depth: "int | None" = None,
+                 allow_hosts: "Iterable[str] | None" = None) -> None:
         u = urllib.parse.urlsplit(upstream)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError("upstream must be an http or https address, for example https://api.openai.com")
+        # Who may call the recorder. A request is taken only when its Host header names this machine (or a name
+        # the owner allowed) and it was not sent by a web page. Without this, a page open in a browser on the
+        # same machine could push requests through the recorder and put entries on the agent's record that the
+        # agent never made, and a page whose name is re-pointed at 127.0.0.1 could read what comes back.
+        names = {"127.0.0.1", "localhost", "::1"}
+        if host and host not in ("0.0.0.0", "::"):
+            names.add(_host_name(host))
+        names.update(_host_name(n) for n in (allow_hosts or ()) if n and n.strip())
+        self.allowed_hosts = frozenset(names)
+        self.blocked = 0
         self.upstream = upstream.rstrip("/")
         self.scheme = u.scheme
         self.up_host = u.hostname
@@ -432,10 +461,30 @@ class RecordingProxy:
         parts = [p for p in path.split("/") if p][:max(0, self.path_depth)]
         return "/" + "/".join(parts)
 
+    def _refusal(self, h: BaseHTTPRequestHandler) -> "str | None":
+        """Why this request is not taken, or None when it is. Nothing refused is forwarded or recorded."""
+        if _host_name(h.headers.get("Host") or "") not in self.allowed_hosts:
+            return ("apir-record proxy refused this request: its Host header names an address the recorder was not "
+                    "started for. Call the recorder at the address it printed when it started, or start it with "
+                    "--allow-host <name> if the agent reaches it by another name.")
+        site = (h.headers.get("Sec-Fetch-Site") or "none").strip().lower()
+        if h.headers.get("Origin") or site not in ("none", "same-origin"):
+            return ("apir-record proxy refused this request: it was sent by a web page. The recorder takes calls "
+                    "from the agent's own process, not from a browser.")
+        return None
+
     # ---- one request ----
     def _handle(self, h: BaseHTTPRequestHandler) -> None:
+        why = self._refusal(h)
+        if why:
+            self.blocked += 1
+            if self.blocked == 1:
+                sys.stderr.write(why + " Later refusals are counted at /_apir/health and not printed.\n")
+            self._answer(h, 403, {"error": why})
+            return
         if h.path == _HEALTH_PATH:
-            self._answer(h, 200, {"ok": True, "upstream": self.upstream, "recorder": self.recorder.stats()})
+            self._answer(h, 200, {"ok": True, "upstream": self.upstream, "blocked": self.blocked,
+                                  "recorder": self.recorder.stats()})
             return
         started = time.time()
         try:

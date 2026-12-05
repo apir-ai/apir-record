@@ -22,7 +22,7 @@ recomputes that record on your own machine with the Python standard library:
   that puts every API call an agent makes on its log book by itself, as hashes
   and call facts, with the request and the answer staying on your machine.
 """
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from .bundle import read_bundle, verify_anchor, verify_bundle, verify_set  # noqa: E402
 from .canonical import (  # noqa: E402

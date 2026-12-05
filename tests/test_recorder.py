@@ -1,4 +1,5 @@
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -204,6 +205,64 @@ class Forwarding(unittest.TestCase):
             _, raw, _ = call(proxy, "/_apir/health")
         self.assertEqual(json.loads(raw)["recorder"]["seen"], 0)
         self.assertEqual(up.requests, [])
+
+
+def raw_call(proxy, path, headers, body=None):
+    """One request with exactly these headers, so a Host or an Origin can be set the way a web page's would be."""
+    data = json.dumps(body).encode() if body is not None else None
+    conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=10)
+    try:
+        conn.putrequest("POST" if data is not None else "GET", path, skip_host=True, skip_accept_encoding=True)
+        for name, value in headers.items():
+            conn.putheader(name, value)
+        if data is not None:
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(data)))
+        conn.endheaders(data)
+        res = conn.getresponse()
+        return res.status, res.read()
+    finally:
+        conn.close()
+
+
+class WhoMayCall(unittest.TestCase):
+    def test_a_web_page_cannot_put_entries_on_the_record(self):
+        with FakeUpstream() as up, FakeAPIR() as apir, recording(up.url, apir.url) as (proxy, recorder):
+            here = f"127.0.0.1:{proxy.port}"
+            for sent_by_a_page in ({"Host": here, "Origin": "https://elsewhere.example"},
+                                   {"Host": here, "Sec-Fetch-Site": "cross-site"},
+                                   {"Host": f"elsewhere.example:{proxy.port}"},  # a name pointed at this machine
+                                   {}):                                           # no Host at all
+                with mock.patch("sys.stderr", io.StringIO()):
+                    status, raw = raw_call(proxy, "/v1/chat/completions", sent_by_a_page, {"model": "m"})
+                self.assertEqual(status, 403, sent_by_a_page)
+                self.assertIn("refused", json.loads(raw)["error"])
+            recorder.flush()
+            status, raw = raw_call(proxy, "/_apir/health", {"Host": f"localhost:{proxy.port}"})
+        health = json.loads(raw)
+        self.assertEqual(status, 200)
+        self.assertEqual(health["blocked"], 4)
+        self.assertEqual(health["recorder"]["seen"], 0)
+        self.assertEqual(up.requests, [])    # nothing was forwarded
+        self.assertEqual(apir.requests, [])  # and nothing went on the record
+
+    def test_the_agents_own_process_is_taken_by_any_local_name(self):
+        with FakeUpstream() as up, FakeAPIR() as apir, recording(up.url, apir.url) as (proxy, recorder):
+            for host in (f"127.0.0.1:{proxy.port}", f"localhost:{proxy.port}", f"LOCALHOST:{proxy.port}", f"[::1]:{proxy.port}"):
+                status, _ = raw_call(proxy, "/v1/chat/completions", {"Host": host}, {"model": "m"})
+                self.assertEqual(status, 200, host)
+            status, _ = raw_call(proxy, "/v1/models", {"Host": f"127.0.0.1:{proxy.port}", "Sec-Fetch-Site": "none"})
+            self.assertEqual(status, 200)
+        self.assertEqual(len(up.requests), 5)
+
+    def test_a_name_the_owner_allowed_is_taken_and_no_other(self):
+        with FakeUpstream() as up, FakeAPIR() as apir, recording(up.url, apir.url, allow_hosts=["Recorder"]) as (proxy, recorder):
+            status, _ = raw_call(proxy, "/v1/chat/completions", {"Host": f"recorder:{proxy.port}"}, {"model": "m"})
+            self.assertEqual(status, 200)
+            with mock.patch("sys.stderr", io.StringIO()):
+                status, _ = raw_call(proxy, "/v1/chat/completions", {"Host": f"recorder.elsewhere.example:{proxy.port}"}, {"model": "m"})
+            self.assertEqual(status, 403)
+        self.assertEqual(len(up.requests), 1)
 
 
 class WhenThingsFail(unittest.TestCase):

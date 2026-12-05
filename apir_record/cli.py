@@ -310,7 +310,8 @@ def _proxy(args: argparse.Namespace) -> int:
     try:
         recorder = Recorder(client, event_type=args.type, missed_file=args.missed_file, dry_run=args.dry_run,
                             on_entry=_print_entry if (args.dry_run or args.print) else None)
-        proxy = RecordingProxy(args.upstream, recorder, host=args.host, port=args.port, path_depth=args.path_depth)
+        proxy = RecordingProxy(args.upstream, recorder, host=args.host, port=args.port, path_depth=args.path_depth,
+                               allow_hosts=args.allow_host)
     except (ValueError, OSError) as err:
         sys.stderr.write(f"The recorder could not start: {err}\n")
         return 2
@@ -420,6 +421,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--upstream", required=True, help="the API to forward to, for example https://api.openai.com")
     p.add_argument("--port", type=int, default=8787, help="the local port to listen on (default 8787)")
     p.add_argument("--host", default="127.0.0.1", help="the local address to listen on (default 127.0.0.1)")
+    p.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                   help="also take requests addressed to NAME, for an agent that reaches the recorder by a name "
+                        "other than 127.0.0.1 or localhost (a container's service name); may be given more than once")
     p.add_argument("--type", default="tool_call", help="the event type each call is recorded as (default tool_call)")
     p.add_argument("--path-depth", type=int, default=None, metavar="N",
                    help="record only the first N parts of each path, for APIs whose paths name people")
